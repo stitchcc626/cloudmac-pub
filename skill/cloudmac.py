@@ -14,6 +14,7 @@ cloudmac.py — 借 GitHub Actions 的免费 macOS runner 编译 / 改签 iOS IP
 """
 import argparse
 import base64
+import http.client
 import json
 import os
 import random
@@ -22,6 +23,13 @@ import subprocess
 import sys
 import time
 import urllib.error
+
+try:  # 手机 DNS 会间歇性 EAI_AGAIN，装了兜底解析就用上
+    import dnsx
+
+    dnsx.install()
+except Exception:
+    pass
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -96,23 +104,33 @@ def api(method, path, data=None, raw_bytes=None, content_type=None, timeout=90):
     elif data is not None:
         body = json.dumps(data).encode()
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=body, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            blob = r.read()
-            if not blob:
+    # 手机网络会抖：连接被重置 / 超时 / 5xx 一律退避重试
+    last = ""
+    for attempt in range(5):
+        req = urllib.request.Request(url, data=body, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                blob = r.read()
+                if not blob:
+                    return None
+                try:
+                    return json.loads(blob)
+                except Exception:
+                    return blob
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "replace")[:600]
+            if e.code == 404:
                 return None
-            try:
-                return json.loads(blob)
-            except Exception:
-                return blob
-    except urllib.error.HTTPError as e:
-        detail = e.read().decode("utf-8", "replace")[:600]
-        if e.code == 404:
-            return None
-        die(f"GitHub API {method} {path} -> HTTP {e.code}\n{detail}")
-    except urllib.error.URLError as e:
-        die(f"网络错误: {e.reason}")
+            if e.code in (502, 503, 504) or e.code == 429:
+                last = f"HTTP {e.code}"
+                time.sleep(2 + attempt * 3)
+                continue
+            die(f"GitHub API {method} {path} -> HTTP {e.code}\n{detail}")
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
+            last = getattr(e, "reason", None) or f"{type(e).__name__}: {e}"
+            time.sleep(2 + attempt * 3)
+            continue
+    die(f"网络不稳定，重试 5 次仍失败（{method} {path}）: {last}")
 
 
 def curl(args):
@@ -167,7 +185,7 @@ def skill_backup_files():
     out = []
     for repo_path, local in SKILL_FILES:
         out.append((repo_path, (SKILL_DIR / local).resolve()))
-    for p in sorted(CI_DIR.glob("*.sh")):
+    for p in sorted(list(CI_DIR.glob("*.sh")) + list(CI_DIR.glob("*.py"))):
         out.append((f"skill/ci/{p.name}", p))
     out.append((f"skill/ci/{WF_NAME}", CI_DIR / WF_NAME))
     return out
@@ -244,7 +262,7 @@ def cmd_init(args):
 
 def push_templates(owner, repo):
     files = [(f".github/workflows/{WF_NAME}", CI_DIR / WF_NAME)]
-    for p in sorted(CI_DIR.glob("*.sh")):
+    for p in sorted(list(CI_DIR.glob("*.sh")) + list(CI_DIR.glob("*.py"))):
         files.append((f"ci/{p.name}", p))
     for path, local in files:
         data = local.read_bytes()
@@ -333,7 +351,25 @@ def latest_run_id(owner, repo):
     return r["workflow_runs"][0]["id"]
 
 
+def set_out_repo(owner, repo, value):
+    """发布目标仓库写在 Actions 变量 OUT_REPO 里；为空则清掉，避免误发布会话产物。"""
+    base = f"/repos/{owner}/{repo}/actions/variables"
+    cur = api("GET", base) or {}
+    names = {v["name"]: v for v in cur.get("variables", [])}
+    if value:
+        if "OUT_REPO" in names:
+            api("PATCH", f"{base}/OUT_REPO", data={"name": "OUT_REPO", "value": value})
+        else:
+            api("POST", base, data={"name": "OUT_REPO", "value": value})
+        info(f"发布目标: {value}")
+    elif "OUT_REPO" in names:
+        api("DELETE", f"{base}/OUT_REPO")
+        info("发布目标: 已关闭（不发布）")
+
+
 def dispatch(owner, repo, inputs):
+    pub = inputs.pop("_publish", "") if isinstance(inputs, dict) else ""
+    set_out_repo(owner, repo, pub)
     wf = WF_NAME
     r = api("POST", f"/repos/{owner}/{repo}/actions/workflows/{wf}/dispatches",
             data={"ref": "main", "inputs": {k: str(v) for k, v in inputs.items() if v not in (None, "")}})
@@ -495,7 +531,10 @@ def watch_and_fetch(owner, repo, prev, args):
         z, err = fetch_logs(owner, repo, rid)
         if z:
             txt = read_logs_text(z)
-            tail = "\n".join(txt.strip().splitlines()[-60:])
+            lines = [l for l in txt.splitlines() if l.strip()]
+            # 只留失败步骤附近的输出，别把整份日志糊到屏幕上
+            hit = [i for i, l in enumerate(lines) if "##[error]" in l or "错误:" in l]
+            tail = "\n".join(lines[max(0, (hit[0] if hit else len(lines)) - 12):][:45])
             info("\n--- 日志末尾 ---\n" + tail)
         else:
             info(err or "")
@@ -537,7 +576,7 @@ def do_patch(args):
     args.payload_tag = tag
     prev = latest_run_id(owner, repo)
     info("[2/4] 触发 macOS runner")
-    dispatch(owner, repo, common_inputs(args))
+    dispatch(owner, repo, dict(common_inputs(args), _publish=args.publish))
     if args.no_watch:
         info("已触发，未等待。用 cloudmac.py status 查看。")
         return
@@ -555,7 +594,7 @@ def do_build(args):
     args.payload_tag = ""
     prev = latest_run_id(owner, repo)
     info("[1/3] 触发 macOS runner 编译 " + args.repo_url)
-    dispatch(owner, repo, common_inputs(args))
+    dispatch(owner, repo, dict(common_inputs(args), _publish=args.publish))
     if args.no_watch:
         info("已触发，未等待。")
         return
@@ -570,6 +609,7 @@ def do_run(args):
         k, _, v = kv.partition("=")
         inputs[k] = v
     prev = latest_run_id(owner, repo)
+    inputs["_publish"] = getattr(args, "publish", "")
     dispatch(owner, repo, inputs)
     info("已触发: " + json.dumps({k: v for k, v in inputs.items() if v}, ensure_ascii=False))
     if args.no_watch:
@@ -657,6 +697,7 @@ def build_parser():
         sp.add_argument("--tag", default="", help="输入资产用的 release tag")
         sp.add_argument("--out", default="", help="产物输出目录")
         sp.add_argument("--no-copy", action="store_true", help="不复制 IPA 到 attachments")
+        sp.add_argument("--publish", default="", help="发布到 owner/repo 的 dist/ 拿直链（留空不发布）")
         sp.add_argument("--watch", dest="no_watch", action="store_false", help="等待并取回产物")
         sp.add_argument("--no-watch", dest="no_watch", action="store_true", help="只触发不等待")
 
