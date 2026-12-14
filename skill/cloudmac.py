@@ -177,6 +177,7 @@ SKILL_ROOT = SKILL_DIR.parent
 SKILL_FILES = [
     ("skill/SKILL.md", "../SKILL.md"),
     ("skill/cloudmac.py", "cloudmac.py"),
+    ("skill/dnsx.py", "dnsx.py"),
 ]
 
 
