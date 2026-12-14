@@ -27,15 +27,29 @@ description: 用 GitHub Actions 的免费 macOS runner（云 Mac）编译源码�
 技能本体可备份到 GitHub（`skill/` 目录），本地被清空也能一键还原：
 `./cloudmac.py backup` / `./cloudmac.py restore`。
 
+## 🚨 只走公开仓库（硬约束）
+
+本账号的私有仓库 macOS 额度**已用完**，私有仓库的 job 会 0 步直接失败。
+所有操作一律用公开仓库：默认 `stitchcc626/cloudmac-pub`。
+
+公开仓库的代价，必须知道：
+
+- **上传的原始 IPA 会短暂公开**：`patch` 会把样本作为 release 资产传到公开仓库，
+  云端用 `gh release download` 取。跑完自动删除该 release（默认行为，`--keep-payload` 可保留）。
+- **产物也公开**：artifact 和 `--publish` 直链对任何登录用户可下载。
+  给私人 App 改包时，记得改完取回本地后清理仓库里的产物（`./cloudmac.py rm --tag <tag>`）。
+- 不想留痕就别用 `--publish`，走 `--watch` 下载到本机即可。
+
 ## 前置（本机已配好，换账号时才需要重来）
 
 1. 令牌：`GITHUB_TOKEN` 环境变量，或 `/root/.config/cloudmac/token`（0600）。
    需要 `repo` + `workflow` 权限。
-2. 运行仓库：默认 `stitchcc626/cloudmac-pub`（**公开**）。
+2. 运行仓库：`stitchcc626/cloudmac-pub`（公开，macOS 分钟不限量）。
 3. 仓库 secret `CLOUDMAC_PAT`：跨仓库发布、或编译私有源码仓库时才需要
    （`github.token` 只能读/写本仓库）。公开仓库编译公开源码不需要。
 
-换账号：`./cloudmac.py init --repo cloudmac --public`，再去 Settings → Secrets 加 `CLOUDMAC_PAT`。
+换账号：`./cloudmac.py init --repo cloudmac-pub`（默认就是公开），
+需要私有仓库才加 `--private`。
 
 ## ⚠️ 计费拦截（2026-12 实际踩到）
 
@@ -43,9 +57,12 @@ description: 用 GitHub Actions 的免费 macOS runner（云 Mac）编译源码�
 or your spending limit needs to be increased`，job 0 步直接失败、没有日志：
 
 - 这是 **GitHub 账户计费**问题，不是技能坏了。私有仓库的 macOS 分钟走付费额度。
-- 解决二选一：① https://github.com/settings/billing 设置 spending limit / 补支付方式；
-  ② 换公开仓库跑（macOS 分钟免费不限量，但源码与产物公开）。
-- `watch` 已能自动读出这条原因并提示，不会只丢一句「构建失败」。
+- 本账号已耗尽 → 固定用公开仓库，别再建私有仓库跑。
+- `watch` 会自动读出这条原因并提示，不会只丢一句「构建失败」。
+
+还会遇到另一种「不是技能的问题」：`The job was not acquired by Runner of type hosted`
+（macOS 机器被抢光）。过几分钟重跑同一条命令即可，`watch` 也会给出提示。
+
 
 
 ## 三种模式
@@ -75,6 +92,9 @@ or your spending limit needs to be increased`，job 0 步直接失败、没有�
 ./cloudmac.py build https://github.com/user/proj.git --scheme MyApp --sign adhoc
 ./cloudmac.py build https://github.com/user/proj.git --ref dev \
                --project App.xcworkspace --scheme MyApp
+
+# 抢不到 macOS 机器时换个池子（容量紧张常见）
+./cloudmac.py patch 应用.ipa --runner macos-14 --sign adhoc
 
 # 发布：把 IPA 推到 owner/repo 的 dist/，拿永久直链（同仓库不需 secret）
 ./cloudmac.py build <repo_url> --publish stitchcc626/cloudmac-pub
@@ -140,6 +160,12 @@ or your spending limit needs to be increased`，job 0 步直接失败、没有�
 | `sign` | adhoc / none / cert | — |
 | `cert_tag` | 证书包 release tag | — |
 | `dylib` | 要注入的 dylib | `tag::hook.dylib` |
+
+## 中转文件会自动清理
+
+`patch` 把样本传到公开仓库的 `in-<时间戳>` release，跑完**自动删除**。
+进程中途断网导致没删掉时，手动清：`./cloudmac.py rm --tag in-20261214-224330`。
+`--keep-payload` 可保留（重跑同一份样本时省一次上传）。
 
 ## 排错顺序
 
