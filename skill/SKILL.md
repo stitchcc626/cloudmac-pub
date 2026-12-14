@@ -20,18 +20,33 @@ description: 用 GitHub Actions 的免费 macOS runner（云 Mac）编译源码�
         ├── prepare.sh     # 取输入 / xcodebuild
         ├── patch.sh       # 改 Info.plist、注入 dylib
         ├── sign.sh        # adhoc / 证书签名
-        └── package.sh     # 打包成 .ipa
+        ├── package.sh     # 打包成 .ipa
+        └── publish.py     # 把 IPA 推到 OUT_REPO 的 dist/ 拿直链
 ```
+
+技能本体可备份到 GitHub（`skill/` 目录），本地被清空也能一键还原：
+`./cloudmac.py backup` / `./cloudmac.py restore`。
 
 ## 前置（本机已配好，换账号时才需要重来）
 
 1. 令牌：`GITHUB_TOKEN` 环境变量，或 `/root/.config/cloudmac/token`（0600）。
    需要 `repo` + `workflow` 权限。
-2. 仓库：`stitchcc626/cloudmac`（私有），工作流已部署。
-3. 仓库 secret `CLOUDMAC_PAT`：只在「编译私有源码仓库」时才用到
-   （`github.token` 只能读本仓库）。公开仓库不需要。
+2. 运行仓库：默认 `stitchcc626/cloudmac-pub`（**公开**）。
+3. 仓库 secret `CLOUDMAC_PAT`：跨仓库发布、或编译私有源码仓库时才需要
+   （`github.token` 只能读/写本仓库）。公开仓库编译公开源码不需要。
 
-换账号：`./cloudmac.py init --repo cloudmac`，再去 Settings → Secrets 加 `CLOUDMAC_PAT`。
+换账号：`./cloudmac.py init --repo cloudmac --public`，再去 Settings → Secrets 加 `CLOUDMAC_PAT`。
+
+## ⚠️ 计费拦截（2026-12 实际踩到）
+
+私有仓库报 `The job was not started because recent account payments have failed
+or your spending limit needs to be increased`，job 0 步直接失败、没有日志：
+
+- 这是 **GitHub 账户计费**问题，不是技能坏了。私有仓库的 macOS 分钟走付费额度。
+- 解决二选一：① https://github.com/settings/billing 设置 spending limit / 补支付方式；
+  ② 换公开仓库跑（macOS 分钟免费不限量，但源码与产物公开）。
+- `watch` 已能自动读出这条原因并提示，不会只丢一句「构建失败」。
+
 
 ## 三种模式
 
@@ -60,6 +75,13 @@ description: 用 GitHub Actions 的免费 macOS runner（云 Mac）编译源码�
 ./cloudmac.py build https://github.com/user/proj.git --scheme MyApp --sign adhoc
 ./cloudmac.py build https://github.com/user/proj.git --ref dev \
                --project App.xcworkspace --scheme MyApp
+
+# 发布：把 IPA 推到 owner/repo 的 dist/，拿永久直链（同仓库不需 secret）
+./cloudmac.py build <repo_url> --publish stitchcc626/cloudmac-pub
+
+# 备份 / 还原技能本体（本地被清空时救命）
+./cloudmac.py backup
+./cloudmac.py restore
 
 # 自检
 ./cloudmac.py run --mode selfcheck --sign adhoc
