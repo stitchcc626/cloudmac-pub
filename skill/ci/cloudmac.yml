@@ -1,0 +1,176 @@
+name: cloudmac
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "patch=改已有 ipa / build=编译源码 / selfcheck=自检"
+        type: choice
+        options: [patch, build, selfcheck]
+        default: patch
+      payload_tag:
+        description: "patch 模式：输入 ipa 所在的 release tag"
+        type: string
+        default: ""
+      repo_src:
+        description: "build 模式：源码地址，形如 https://github.com/a/b.git@main"
+        type: string
+        default: ""
+      target:
+        description: "build 模式：工程::Scheme，留空自动识别"
+        type: string
+        default: ""
+      bundle_id:
+        description: "改包名（留空不改）"
+        type: string
+        default: ""
+      display_name:
+        description: "改应用名（留空不改）"
+        type: string
+        default: ""
+      version:
+        description: "版本，形如 1.2.3 或 1.2.3+45（留空不改）"
+        type: string
+        default: ""
+      sign:
+        description: "签名方式"
+        type: choice
+        options: [adhoc, none, cert]
+        default: adhoc
+      cert_tag:
+        description: "cert 签名：证书包所在 release tag"
+        type: string
+        default: ""
+      dylib:
+        description: "注入 dylib：tag::文件名.dylib（留空不注入）"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: cloudmac-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_PAT: ${{ secrets.CLOUDMAC_PAT }}
+      IN_MODE: ${{ inputs.mode }}
+      IN_PAYLOAD_TAG: ${{ inputs.payload_tag }}
+      IN_REPO_SRC: ${{ inputs.repo_src }}
+      IN_TARGET: ${{ inputs.target }}
+      IN_BUNDLE_ID: ${{ inputs.bundle_id }}
+      IN_DISPLAY_NAME: ${{ inputs.display_name }}
+      IN_VERSION: ${{ inputs.version }}
+      IN_SIGN: ${{ inputs.sign }}
+      IN_CERT_TAG: ${{ inputs.cert_tag }}
+      IN_DYLIB: ${{ inputs.dylib }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 环境信息
+        run: |
+          sw_vers
+          xcodebuild -version
+          echo "runner=${RUNNER_OS}-${RUNNER_ARCH} job=${GITHUB_RUN_ID}"
+
+      - name: 解析输入
+        run: |
+          set -euo pipefail
+          MODE="${IN_MODE}"
+          REPO_URL=""; REPO_REF=""; PROJECT=""; SCHEME=""
+          VERSION=""; BUILD_NUMBER=""; DYLIB_TAG=""; DYLIB_ASSET=""
+
+          # repo_src -> REPO_URL / REPO_REF（按最后一个 @ 切分）
+          if [ -n "${IN_REPO_SRC}" ]; then
+            case "${IN_REPO_SRC}" in
+              *@*) REPO_URL="${IN_REPO_SRC%@*}"; REPO_REF="${IN_REPO_SRC##*@}" ;;
+              *)   REPO_URL="${IN_REPO_SRC}" ;;
+            esac
+          fi
+
+          # target -> PROJECT / SCHEME（工程::Scheme）
+          if [ -n "${IN_TARGET}" ]; then
+            case "${IN_TARGET}" in
+              *::*) PROJECT="${IN_TARGET%%::*}"; SCHEME="${IN_TARGET##*::}" ;;
+              *)    PROJECT="${IN_TARGET}" ;;
+            esac
+          fi
+
+          # version -> VERSION / BUILD_NUMBER（1.2.3+45）
+          if [ -n "${IN_VERSION}" ]; then
+            case "${IN_VERSION}" in
+              *+*) VERSION="${IN_VERSION%%+*}"; BUILD_NUMBER="${IN_VERSION##*+}" ;;
+              *)   VERSION="${IN_VERSION}" ;;
+            esac
+          fi
+
+          # dylib -> DYLIB_TAG / DYLIB_ASSET（tag::x.dylib）
+          if [ -n "${IN_DYLIB}" ]; then
+            case "${IN_DYLIB}" in
+              *::*) DYLIB_TAG="${IN_DYLIB%%::*}"; DYLIB_ASSET="${IN_DYLIB##*::}" ;;
+              *)    DYLIB_TAG="${IN_PAYLOAD_TAG}"; DYLIB_ASSET="${IN_DYLIB}" ;;
+            esac
+          fi
+
+          {
+            echo "MODE=$MODE"
+            echo "REPO_URL=$REPO_URL"
+            echo "REPO_REF=$REPO_REF"
+            echo "PROJECT=$PROJECT"
+            echo "SCHEME=$SCHEME"
+            echo "BUNDLE_ID=${IN_BUNDLE_ID}"
+            echo "DISPLAY_NAME=${IN_DISPLAY_NAME}"
+            echo "VERSION=$VERSION"
+            echo "BUILD_NUMBER=$BUILD_NUMBER"
+            echo "PAYLOAD_TAG=${IN_PAYLOAD_TAG}"
+            echo "SIGN=${IN_SIGN}"
+            echo "CERT_TAG=${IN_CERT_TAG}"
+            echo "DYLIB_TAG=$DYLIB_TAG"
+            echo "DYLIB_ASSET=$DYLIB_ASSET"
+          } >> "$GITHUB_ENV"
+
+      - name: 准备输入
+        run: bash ci/prepare.sh
+
+      - name: 改包（plist / 注入）
+        run: bash ci/patch.sh
+
+      - name: 签名
+        run: bash ci/sign.sh
+
+      - name: 打包
+        run: bash ci/package.sh
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v5
+        with:
+          name: ipa
+          path: |
+            work/*.ipa
+            work/result-info.txt
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+      - name: 发布 IPA（可直接下载）
+        if: always()
+        env:
+          OUT_REPO: ${{ vars.OUT_REPO }}
+        run: |
+          IPA=$(ls work/*.ipa 2>/dev/null | head -1 || true)
+          if [ -n "$IPA" ] && [ -n "${OUT_REPO}" ]; then
+            IPA_PATH="$IPA" python3 ci/publish.py || echo "publish skipped/failed"
+          fi
+
+      - name: 摘要
+        if: always()
+        run: |
+          echo "### cloudmac ${{ inputs.mode }}" >> "$GITHUB_STEP_SUMMARY"
+          cat work/result-info.txt >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
