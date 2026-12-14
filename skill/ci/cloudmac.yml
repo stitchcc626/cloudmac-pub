@@ -160,7 +160,7 @@ jobs:
           compression-level: 0
 
       - name: 发布 IPA（可直接下载）
-        if: always()
+        if: always() && inputs.mode != 'selfcheck'
         env:
           OUT_REPO: ${{ vars.OUT_REPO }}
         run: |
