@@ -56,7 +56,8 @@ concurrency:
 
 jobs:
   ios:
-    runs-on: macos-15
+    # 抢不到机器时用 --runner macos-14 / macos-13 换个池子
+    runs-on: ${{ vars.RUNNER_LABEL || 'macos-15' }}
     timeout-minutes: 60
     env:
       GH_TOKEN: ${{ github.token }}
