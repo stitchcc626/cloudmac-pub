@@ -51,6 +51,20 @@ def die(msg, code=1):
     sys.exit(code)
 
 
+class _StripAuthOnRedirect(urllib.request.HTTPRedirectHandler):
+    """GitHub 的 artifact/release 下载会 302 到 blob 存储，那里带 token 会 401。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and "api.github.com" not in urllib.parse.urlsplit(newurl).netloc:
+            new.remove_header("Authorization")
+            new.unredirected_hdrs.pop("Authorization", None)
+        return new
+
+
+urllib.request.install_opener(urllib.request.build_opener(_StripAuthOnRedirect()))
+
+
 def hsize(n):
     n = float(n or 0)
     for u in ("B", "KB", "MB", "GB"):
@@ -237,7 +251,7 @@ def cmd_init(args):
     me = whoami()
     owner = args.owner or me
     repo = args.repo or "cloudmac"
-    private = not args.public
+    private = bool(getattr(args, "private", False)) and not args.public
     info(f"账号: {me}")
 
     r = api("GET", f"/repos/{owner}/{repo}")
@@ -352,6 +366,19 @@ def latest_run_id(owner, repo):
     return r["workflow_runs"][0]["id"]
 
 
+def set_var(owner, repo, name, value):
+    base = f"/repos/{owner}/{repo}/actions/variables"
+    cur = api("GET", base) or {}
+    names = {v["name"] for v in cur.get("variables", [])}
+    if value:
+        if name in names:
+            api("PATCH", f"{base}/{name}", data={"name": name, "value": value})
+        else:
+            api("POST", base, data={"name": name, "value": value})
+    elif name in names:
+        api("DELETE", f"{base}/{name}")
+
+
 def set_out_repo(owner, repo, value):
     """发布目标仓库写在 Actions 变量 OUT_REPO 里；为空则清掉，避免误发布会话产物。"""
     base = f"/repos/{owner}/{repo}/actions/variables"
@@ -370,7 +397,12 @@ def set_out_repo(owner, repo, value):
 
 def dispatch(owner, repo, inputs):
     pub = inputs.pop("_publish", "") if isinstance(inputs, dict) else ""
+    runner = inputs.pop("_runner", "") if isinstance(inputs, dict) else ""
     set_out_repo(owner, repo, pub)
+    if runner is not None:
+        set_var(owner, repo, "RUNNER_LABEL", runner)
+        if runner:
+            info(f"runner: {runner}")
     wf = WF_NAME
     r = api("POST", f"/repos/{owner}/{repo}/actions/workflows/{wf}/dispatches",
             data={"ref": "main", "inputs": {k: str(v) for k, v in inputs.items() if v not in (None, "")}})
@@ -394,8 +426,18 @@ def wait_run(owner, repo, prev_id, timeout_min=45):
 
     info(f"运行 id={rid}  https://github.com/{owner}/{repo}/actions/runs/{rid}")
     last = None
+    misses = 0
     while time.time() - t0 < timeout_min * 60:
-        r = api("GET", f"/repos/{owner}/{repo}/actions/runs/{rid}")
+        try:
+            r = api("GET", f"/repos/{owner}/{repo}/actions/runs/{rid}")
+        except SystemExit:  # api() 重试耗尽时是 die()，这里不能直接放弃
+            misses += 1
+            if misses > 12:
+                die("网络一直不通，先记下 run id，恢复后 get <id> 取产物")
+            info(f"  网络抖动，稍后重试（{misses}）")
+            time.sleep(10)
+            continue
+        misses = 0
         st, cv = r["status"], r["conclusion"]
         if st != last:
             info(f"  状态: {st}" + (f" / {cv}" if cv else ""))
@@ -415,12 +457,32 @@ def print_jobs(owner, repo, rid):
             info(f"    {mark} {s['name']}  [{s['conclusion'] or s['status']}]")
 
 
+def http_get_file(url, dest, token_ok=True):
+    """用 Python 下载（走 dnsx 兜底解析），替代 curl 以规避手机 DNS 抖动。"""
+    last = ""
+    for attempt in range(4):
+        req = urllib.request.Request(url)
+        if token_ok:
+            req.add_header("Authorization", "Bearer " + token())
+        req.add_header("Accept", "application/vnd.github+json")
+        req.add_header("User-Agent", "cloudmac")
+        try:
+            with urllib.request.urlopen(req, timeout=180) as r, open(dest, "wb") as f:
+                shutil.copyfileobj(r, f)
+            return True, ""
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
+            last = f"{type(e).__name__}: {e}"
+            time.sleep(2 + attempt * 3)
+    return False, last
+
+
 def fetch_logs(owner, repo, rid, save=None):
     """下载运行日志 zip 并解出文本。日志接口 302 到 object storage，用 curl 处理跳转。"""
     dest = Path(save) if save else WORK_DIR / f"cloudmac-log-{rid}.zip"
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     url = f"{API}/repos/{owner}/{repo}/actions/runs/{rid}/logs"
-    code, out = curl(["-L", "-H", "Authorization: Bearer " + token(), "-o", str(dest), url])
+    ok, err = http_get_file(url, dest)
+    code, out = (0, "") if ok else (1, err)
     if code != 0:
         return None, f"日志下载失败（运行结束 90 天后会过期）: {out[:200]}"
     return dest, None
@@ -450,8 +512,8 @@ def download_artifact(owner, repo, rid, outdir):
     got = []
     for a in arts:
         zpath = outdir / (a["name"] + ".zip")
-        code, out = curl(["-L", "-H", "Authorization: Bearer " + token(),
-                          "-o", str(zpath), a["archive_download_url"]])
+        ok, err = http_get_file(a["archive_download_url"], zpath)
+        code, out = (0, "") if ok else (1, err)
         if code != 0:
             info(f"  ! 下载 {a['name']} 失败: {out[:150]}")
             continue
@@ -521,8 +583,8 @@ def explain_block(owner, repo, rid):
                 f"\n    2) 换成公开仓库跑（macOS 分钟免费不限量，但产物和源码公开）："
                 f"\n       cloudmac.py init --repo cloudmac-pub --public"
             )
-        elif "capacity" in joined:
-            info("\n  macOS runner 容量紧张，稍等重试即可。")
+        elif "capacity" in joined or "not acquired" in joined:
+            info("\n  GitHub 托管 macOS runner 暂时拿不到机器（平台容量问题，不是技能故障）：\n  过几分钟重跑同一条命令即可。")
 
 
 def watch_and_fetch(owner, repo, prev, args):
@@ -583,8 +645,11 @@ def do_patch(args):
         return
     info("[3/4] 等待构建…")
     ipas = watch_and_fetch(owner, repo, prev, args)
-    if not args.keep_payload and not ipas:
-        info("(保留输入 release 以便重跑；--keep-payload 控制)")
+    # 公开仓库里中转的原始 IPA 不能留着，跑完就删
+    if not args.keep_payload:
+        cleanup_payload(owner, repo, args.payload_tag)
+    else:
+        info(f"(保留中转 release {args.payload_tag}；用 rm --tag 手动清理)")
 
 
 def do_build(args):
@@ -611,6 +676,7 @@ def do_run(args):
         inputs[k] = v
     prev = latest_run_id(owner, repo)
     inputs["_publish"] = getattr(args, "publish", "")
+    inputs["_runner"] = getattr(args, "runner", None)
     dispatch(owner, repo, inputs)
     info("已触发: " + json.dumps({k: v for k, v in inputs.items() if v}, ensure_ascii=False))
     if args.no_watch:
@@ -658,6 +724,16 @@ def cmd_get(args):
         info(f"IPA: {ipa}")
 
 
+def cleanup_payload(owner, repo, tag):
+    if not tag:
+        return
+    rel = get_release(owner, repo, tag)
+    if not rel:
+        return
+    api("DELETE", f"/repos/{owner}/{repo}/releases/{rel['id']}")
+    info(f"已清理中转 release: {tag}")
+
+
 def cmd_rm(args):
     owner, repo = repo_full(args)
     rel = get_release(owner, repo, args.tag)
@@ -699,12 +775,14 @@ def build_parser():
         sp.add_argument("--out", default="", help="产物输出目录")
         sp.add_argument("--no-copy", action="store_true", help="不复制 IPA 到 attachments")
         sp.add_argument("--publish", default="", help="发布到 owner/repo 的 dist/ 拿直链（留空不发布）")
+        sp.add_argument("--runner", default=None, help="换 runner 池：macos-15 / macos-14 / macos-13")
         sp.add_argument("--watch", dest="no_watch", action="store_false", help="等待并取回产物")
         sp.add_argument("--no-watch", dest="no_watch", action="store_true", help="只触发不等待")
 
     sp = sub.add_parser("init", help="创建仓库并上传工作流")
     sp.add_argument("--repo", dest="repo", help="仓库名")
-    sp.add_argument("--public", action="store_true", help="建公开仓库（macOS 分钟数不限量）")
+    sp.add_argument("--public", action="store_true", help="(默认就是公开) 建公开仓库")
+    sp.add_argument("--private", action="store_true", help="建私有仓库（额度耗尽后跑不起来）")
     sp.set_defaults(func=cmd_init)
 
     sp = sub.add_parser("push", help="只同步工作流/脚本模板")
