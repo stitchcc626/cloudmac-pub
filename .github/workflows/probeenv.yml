@@ -1,0 +1,14 @@
+name: probeenv
+on: workflow_dispatch
+jobs:
+  p:
+    runs-on: ${{ vars.RUNNER_LABEL || 'macos-15' }}
+    steps:
+      - run: |
+          sw_vers
+          ls /Applications | grep -i xcode || true
+          xcode-select -p
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i iphone || true
+          sysctl -n hw.ncpu
+          df -h / | tail -1
