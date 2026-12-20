@@ -57,7 +57,7 @@ case "$MODE" in
     xcodebuild "${ARGS[@]}" -scheme "$SCHEME" -configuration Release -sdk iphoneos \
       -destination 'generic/platform=iOS' -derivedDataPath "$PWD/../dd" \
       CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-      build | tail -40
+      build | tail -300
 
     cd "$GITHUB_WORKSPACE"
     rm -rf work/x && mkdir -p work/x/Payload
