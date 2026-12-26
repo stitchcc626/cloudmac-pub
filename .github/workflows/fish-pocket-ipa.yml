@@ -122,6 +122,44 @@ jobs:
             ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             archive 2>&1 | tee build/archive.log | tail -n 600
+      - name: Strip embedded signatures for ESign
+        working-directory: app
+        run: |
+          set -euo pipefail
+          APP=$(find build/DshIOS.xcarchive/Products/Applications -maxdepth 1 -name '*.app' | head -n 1)
+          test -d "$APP"
+          echo "strip: $APP"
+          find "$APP" -name '*.origin' -type f -delete
+          find "$APP" -name '_CodeSignature' -type d -prune -exec rm -rf {} +
+          find "$APP" -name 'embedded.mobileprovision' -type f -delete
+          python3 - "$APP" <<'PY'
+          import os, struct, subprocess, sys
+          root = sys.argv[1]
+          magics = {0xfeedface, 0xcefaedfe, 0xfeedfacf, 0xcffaedfe, 0xcafebabe, 0xbebafeca}
+          total = stripped = 0
+          for d, _, files in os.walk(root):
+              if os.path.basename(d) == "_CodeSignature":
+                  continue
+              for f in files:
+                  p = os.path.join(d, f)
+                  if os.path.islink(p) or not os.path.isfile(p):
+                      continue
+                  with open(p, "rb") as fh:
+                      head = fh.read(4)
+                  if len(head) < 4:
+                      continue
+                  le = struct.unpack("<I", head)[0]
+                  be = struct.unpack(">I", head)[0]
+                  if le not in magics and be not in magics:
+                      continue
+                  total += 1
+                  r = subprocess.run(["codesign", "--remove-signature", p], capture_output=True, text=True)
+                  if r.returncode == 0:
+                      stripped += 1
+          print(f"strip complete: macho={total} stripped={stripped}")
+          PY
+          python3 ../scripts/verify-unsigned.py "$APP"
+
       - name: Package unsigned IPA
         run: |
           set -euo pipefail
