@@ -1,0 +1,11 @@
+name: probexcode27
+on: workflow_dispatch
+jobs:
+  p:
+    runs-on: xcode-27
+    steps:
+      - run: |
+          sw_vers
+          ls /Applications | grep -i xcode || true
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i iphone || true
