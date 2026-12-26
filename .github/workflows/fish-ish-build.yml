@@ -24,10 +24,8 @@ jobs:
         run: |
           set -e
           xcodebuild -version
-          command -v meson || pip3 install --user meson
-          command -v ninja || brew install ninja
+          command -v meson || brew install meson ninja
           command -v llvm-config || brew install llvm libarchive
-          export PATH="$HOME/.local/bin:$PATH"
           meson --version && ninja --version
 
       - name: Fetch ish-arm64 source
@@ -43,12 +41,10 @@ jobs:
 
       - name: Build libish
         run: |
-          export PATH="$HOME/.local/bin:$PATH"
           bash scripts/ish/build_ish.sh 2>&1 | tail -n 120
 
       - name: Build Alpine rootfs
         run: |
-          export PATH="$HOME/.local/bin:$PATH"
           bash scripts/ish/prepare_alpine_rootfs.sh 3.21 2>&1 | tail -n 120
           cd scripts/ish/resources
           rm -f alpine-rootfs-stored.zip alpine-rootfs.zip
