@@ -15,6 +15,8 @@ jobs:
   build:
     runs-on: xcode-27
     timeout-minutes: 120
+    env:
+      FISH_POCKET_CONTENT_PRODUCER: fish-pocket-local
     steps:
       - uses: actions/checkout@v5
         with:
