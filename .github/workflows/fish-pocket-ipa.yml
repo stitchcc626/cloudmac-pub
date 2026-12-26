@@ -1,0 +1,149 @@
+name: fish-pocket-ipa
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: fish-pocket branch
+        default: feature/ish-phone-runner
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: fish-pocket-ipa
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: stitchcc626/fish-pocket
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: engine/package-lock.json
+      - name: Xcode
+        run: |
+          for v in 27.2 27.1 27.0 27; do
+            if [ -d "/Applications/Xcode_${v}.app" ]; then
+              sudo xcode-select -s "/Applications/Xcode_${v}.app"
+              break
+            fi
+          done
+          xcode-select -p
+          xcodebuild -version
+      - name: Cache nodejs-mobile
+        id: nodejs-mobile
+        uses: actions/cache@v5
+        with:
+          path: |
+            vendor/nodejs-mobile/ios
+            vendor/nodejs-mobile/rooted
+          key: nodejs-mobile-${{ hashFiles('scripts/fetch-nodejs-mobile.sh', 'scripts/build-nodejs-mobile.sh') }}
+      - name: Fetch nodejs-mobile
+        if: steps.nodejs-mobile.outputs.cache-hit != 'true'
+        run: scripts/fetch-nodejs-mobile.sh
+      - name: Cache Python
+        id: python
+        uses: actions/cache@v5
+        with:
+          path: |
+            vendor/python/ios
+            vendor/python/rooted
+          key: python-${{ hashFiles('scripts/fetch-python.sh') }}
+      - name: Fetch Python
+        if: steps.python.outputs.cache-hit != 'true'
+        run: scripts/fetch-python.sh
+      - name: Cache Python packages
+        id: python-packages
+        uses: actions/cache@v5
+        with:
+          path: vendor/python-packages
+          key: python-packages-${{ hashFiles('scripts/fetch-python-packages.sh', 'scripts/build-python-packages.sh', 'scripts/fetch-python.sh') }}
+      - name: Fetch Python packages
+        if: steps.python-packages.outputs.cache-hit != 'true'
+        run: scripts/fetch-python-packages.sh
+      - name: Check NodeMobile imports
+        run: scripts/check-root-imports.sh
+      - name: Cache libgit2
+        id: libgit2
+        uses: actions/cache@v5
+        with:
+          path: |
+            vendor/libgit2/Libgit2.xcframework
+            vendor/libgit2/ios-arm64
+            vendor/libgit2/ios-arm64-simulator
+            vendor/libgit2/macos
+          key: libgit2-${{ runner.os }}-${{ hashFiles('scripts/build-libgit2.sh') }}
+      - name: Build libgit2
+        if: steps.libgit2.outputs.cache-hit != 'true'
+        run: scripts/build-libgit2.sh
+      - name: Cache FFmpeg
+        id: ffmpeg
+        uses: actions/cache@v5
+        with:
+          path: vendor/ffmpeg/FFmpeg.xcframework
+          key: ffmpeg-${{ runner.os }}-${{ hashFiles('scripts/fetch-ffmpeg.sh', 'scripts/build-ffmpeg.sh', 'native/ffmpeg/**') }}
+      - name: Fetch FFmpeg
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        run: scripts/fetch-ffmpeg.sh
+      - name: Assemble engine
+        run: scripts/build-engine.sh
+      - name: Fetch iSH-ARM64 runtime
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          RUN_ID=$(gh run list --repo stitchcc626/cloudmac-pub --workflow fish-ish-build.yml --status success --limit 1 --json databaseId -q '.[0].databaseId')
+          echo "runtime run $RUN_ID"
+          rm -rf /tmp/ish && mkdir -p /tmp/ish
+          gh run download "$RUN_ID" --repo stitchcc626/cloudmac-pub -n ish-runtime -D /tmp/ish
+          mkdir -p app/DshIOS/Vendor/ish
+          tar -xzf /tmp/ish/ish-libs.tar.gz -C app/DshIOS/Vendor/ish
+          ls -la app/DshIOS/Vendor/ish app/DshIOS/Vendor/ish/libs app/DshIOS/Vendor/ish/resources | head -60
+      - name: Generate project
+        run: |
+          command -v xcodegen >/dev/null || brew install xcodegen
+          cd app && xcodegen generate --quiet
+      - name: Archive (iOS device, unsigned)
+        working-directory: app
+        run: |
+          set -o pipefail
+          xcodebuild -project DshIOS.xcodeproj -scheme DshIOS \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/DshIOS.xcarchive \
+            -skipPackagePluginValidation \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            archive 2>&1 | tee build/archive.log | tail -n 120
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP=$(find app/build/DshIOS.xcarchive/Products/Applications -maxdepth 1 -name '*.app' | head -n 1)
+          test -d "$APP"
+          NAME=$(basename "$APP" .app)
+          rm -rf app/build/Payload app/build/unsigned
+          mkdir -p app/build/Payload app/build/unsigned
+          cp -R "$APP" app/build/Payload/
+          touch app/build/Payload/"$NAME".app/.fish-pocket-unsigned
+          cd app/build
+          zip -qry "unsigned/FishPocket-unsigned.ipa" Payload
+          cd unsigned
+          ls -l
+          shasum -a 256 *.ipa | tee SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FishPocket-unsigned-ipa
+          path: app/build/unsigned/
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="fish-pocket-$(date -u +%Y%m%d-%H%M%S)"
+          gh release create "$TAG" app/build/unsigned/*.ipa app/build/unsigned/SHA256SUMS.txt --repo stitchcc626/cloudmac-pub --title "Fish Pocket unsigned IPA $TAG" --notes "Unsigned arm64 IPA from stitchcc626/fish-pocket@${{ inputs.ref }}"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
